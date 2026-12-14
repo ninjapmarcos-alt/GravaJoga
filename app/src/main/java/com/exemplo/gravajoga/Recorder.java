@@ -9,6 +9,7 @@ import java.io.FileReader;
 import java.io.FileWriter;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.lang.reflect.Method;
 import java.nio.ByteBuffer;
@@ -22,8 +23,7 @@ import rikka.shizuku.Shizuku;
 
 // Grava e refaz eventos brutos da tela de toque (/dev/input/eventN) usando o Shizuku.
 public class Recorder {
-    static final boolean IS64 = android.os.Process.is64Bit();
-    static final int REC = IS64 ? 24 : 16;   // tamanho de um input_event
+    static boolean is64 = android.os.Process.is64Bit();
     static volatile int state = 0;           // 0 parado, 1 gravando, 2 refazendo
     static volatile boolean stopFlag = false;
     static Process proc;
@@ -39,11 +39,29 @@ public class Recorder {
 
     static File file(int slot) { return new File(dir, "rec_" + slot + ".txt"); }
 
+    // tamanho de um input_event (depende se o shell do sistema e 32 ou 64 bits)
+    static int rec() { return is64 ? 24 : 16; }
+
     // roda um comando no shell com permissao do Shizuku
     static Process sh(String cmd) throws Exception {
         Method m = Shizuku.class.getDeclaredMethod("newProcess", String[].class, String[].class, String.class);
         m.setAccessible(true);
         return (Process) m.invoke(null, new Object[]{new String[]{"sh", "-c", cmd}, null, null});
+    }
+
+    // pergunta ao proprio shell se ele e 32 ou 64 bits
+    static void detectBits() {
+        try {
+            Process p = sh("getconf LONG_BIT");
+            BufferedReader r = new BufferedReader(new InputStreamReader(p.getInputStream()));
+            String l = r.readLine();
+            if (l != null) {
+                l = l.trim();
+                if (l.equals("64")) is64 = true;
+                else if (l.equals("32")) is64 = false;
+            }
+            p.destroy();
+        } catch (Exception ignored) {}
     }
 
     static boolean readFully(InputStream in, byte[] b) throws IOException {
@@ -67,6 +85,22 @@ public class Recorder {
         }
     }
 
+    // le o que o comando escreve no erro, em segundo plano
+    static StringBuffer drain(final Process p) {
+        final StringBuffer sb = new StringBuffer();
+        Thread t = new Thread(() -> {
+            try {
+                InputStream e = p.getErrorStream();
+                byte[] x = new byte[256];
+                int n;
+                while ((n = e.read(x)) > 0) sb.append(new String(x, 0, n));
+            } catch (Exception ignored) {}
+        });
+        t.setDaemon(true);
+        t.start();
+        return sb;
+    }
+
     // ---------- GRAVAR ----------
     static void startRec(final int slot, final String dev) {
         if (state != 0) return;
@@ -74,19 +108,20 @@ public class Recorder {
         stopFlag = false;
         say("Gravando a fase " + slot + "... jogue! Aperte ■ para parar.");
         new Thread(() -> {
+            long t0 = System.nanoTime();
             ArrayList<long[]> ev = new ArrayList<>();
             long leadMs = 0;
             String err = "";
             try {
+                detectBits();
                 proc = sh("cat " + dev);
                 InputStream in = proc.getInputStream();
-                byte[] b = new byte[REC];
-                long t0 = System.nanoTime();
+                byte[] b = new byte[rec()];
                 long first = -1;
                 while (readFully(in, b)) {
                     ByteBuffer bb = ByteBuffer.wrap(b).order(ByteOrder.LITTLE_ENDIAN);
-                    long sec = IS64 ? bb.getLong() : bb.getInt();
-                    long usec = IS64 ? bb.getLong() : bb.getInt();
+                    long sec = is64 ? bb.getLong() : bb.getInt();
+                    long usec = is64 ? bb.getLong() : bb.getInt();
                     int type = bb.getShort() & 0xffff;
                     int code = bb.getShort() & 0xffff;
                     int val = bb.getInt();
@@ -107,7 +142,7 @@ public class Recorder {
             if (ev.isEmpty()) { say("Nada foi gravado. Toque na tela do jogo durante a gravação."); return; }
             try {
                 save(slot, dev, leadMs, ev);
-                say("Fase " + slot + " salva (" + ev.size() + " eventos). Aperte ▶ no início da fase.");
+                say("Fase " + slot + " salva (" + ev.size() + " eventos, " + (is64 ? "64" : "32") + " bits). Aperte ▶ no início da fase.");
             } catch (Exception e) {
                 say("Erro ao salvar: " + e.getMessage());
             }
@@ -153,12 +188,13 @@ public class Recorder {
 
     // ---------- REFAZER ----------
     static void put(ByteArrayOutputStream o, int type, int code, int value) {
-        ByteBuffer bb = ByteBuffer.allocate(REC).order(ByteOrder.LITTLE_ENDIAN);
-        if (IS64) { bb.putLong(0); bb.putLong(0); } else { bb.putInt(0); bb.putInt(0); }
+        int r = rec();
+        ByteBuffer bb = ByteBuffer.allocate(r).order(ByteOrder.LITTLE_ENDIAN);
+        if (is64) { bb.putLong(0); bb.putLong(0); } else { bb.putInt(0); bb.putInt(0); }
         bb.putShort((short) type);
         bb.putShort((short) code);
         bb.putInt(value);
-        o.write(bb.array(), 0, REC);
+        o.write(bb.array(), 0, r);
     }
 
     static void waitUntil(long t) {
@@ -178,6 +214,7 @@ public class Recorder {
         new Thread(() -> {
             Process p = null;
             OutputStream os = null;
+            StringBuffer eb = null;
             try {
                 ArrayList<long[]> ev = new ArrayList<>();
                 long lead = 0;
@@ -191,7 +228,9 @@ public class Recorder {
                     else if (s.length == 4) ev.add(new long[]{Long.parseLong(s[0]), Long.parseLong(s[1]), Long.parseLong(s[2]), Long.parseLong(s[3])});
                 }
                 r.close();
+                detectBits();
                 p = sh("cat > " + d);
+                eb = drain(p);
                 os = new BufferedOutputStream(p.getOutputStream(), 8192);
                 long start = System.nanoTime() + lead * 1000000L;
                 Set<Integer> active = new HashSet<>();
@@ -227,7 +266,8 @@ public class Recorder {
                 }
                 say(stopFlag ? "Parado." : "Fim da gravação.");
             } catch (Exception e) {
-                say("Erro: " + e.getMessage());
+                try { Thread.sleep(300); } catch (Exception ignored) {}
+                say("Erro: " + e.getMessage() + (eb != null && eb.length() > 0 ? " | " + eb : "") + " [" + (is64 ? "64" : "32") + " bits]");
             } finally {
                 try { if (os != null) os.close(); } catch (Exception ignored) {}
                 try { if (p != null) p.destroy(); } catch (Exception ignored) {}

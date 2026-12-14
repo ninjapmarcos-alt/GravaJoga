@@ -4,6 +4,8 @@ import android.os.IBinder;
 import android.os.SystemClock;
 import android.view.Display;
 import android.view.InputDevice;
+import android.view.KeyCharacterMap;
+import android.view.KeyEvent;
 import android.view.MotionEvent;
 import java.io.BufferedReader;
 import java.io.BufferedWriter;
@@ -13,7 +15,6 @@ import java.io.FileReader;
 import java.io.FileWriter;
 import java.io.IOException;
 import java.io.InputStream;
-import java.io.InputStreamReader;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.nio.ByteBuffer;
@@ -33,7 +34,9 @@ public class Recorder {
     static boolean is64 = android.os.Process.is64Bit();
     static volatile int state = 0;           // 0 parado, 1 gravando, 2 refazendo
     static volatile boolean stopFlag = false;
+    static volatile boolean loop = false;    // repetir sozinho ao terminar
     static Process proc;
+    static InputStream recIn;
     static File dir;
     static Listener listener;
 
@@ -128,6 +131,7 @@ public class Recorder {
                 detectBits();
                 proc = sh("cat " + dev);
                 InputStream in = proc.getInputStream();
+                recIn = in;
                 byte[] b = new byte[rec()];
                 long first = -1;
                 while (readFully(in, b)) {
@@ -163,7 +167,10 @@ public class Recorder {
 
     static void stopRec() {
         stopFlag = true;
-        try { if (proc != null) proc.destroy(); } catch (Exception ignored) {}
+        new Thread(() -> {
+            try { if (recIn != null) recIn.close(); } catch (Exception ignored) {}
+            try { if (proc != null) proc.destroy(); } catch (Exception ignored) {}
+        }).start();
     }
 
     static void stopPlay() { stopFlag = true; }
@@ -198,7 +205,7 @@ public class Recorder {
         w.close();
     }
 
-    // ---------- REFAZER (injecao pelo InputManager) ----------
+    // ---------- INJECAO pelo InputManager ----------
     static void setScreen(Display d) {
         android.util.DisplayMetrics dm = new android.util.DisplayMetrics();
         d.getRealMetrics(dm);
@@ -244,6 +251,24 @@ public class Recorder {
                 devId = id;
                 break;
             }
+        }
+    }
+
+    // aperta uma tecla do sistema (3 = Inicio, 4 = Voltar, 187 = Recentes)
+    static void key(int code) throws Exception {
+        try {
+            initInject();
+            long now = SystemClock.uptimeMillis();
+            int[] acts = {KeyEvent.ACTION_DOWN, KeyEvent.ACTION_UP};
+            for (int a : acts) {
+                KeyEvent ev = new KeyEvent(now, SystemClock.uptimeMillis(), a, code, 0, 0,
+                    KeyCharacterMap.VIRTUAL_KEYBOARD, 0, 0, InputDevice.SOURCE_KEYBOARD);
+                inj.invoke(imgr, ev, 0);
+            }
+        } catch (Exception e) {
+            imgr = null;
+            inj = null;
+            throw e;
         }
     }
 
@@ -341,6 +366,32 @@ public class Recorder {
         }
     }
 
+    static void liftAll() throws Exception {
+        for (int i = 0; i < 10; i++) {
+            if (act[i]) { send(1, i); act[i] = false; }
+        }
+    }
+
+    // refaz a gravacao uma vez
+    static void playOnce(List<long[]> ev, long lead) throws Exception {
+        Arrays.fill(act, false);
+        curSlot = 0;
+        downTime = 0;
+        long start = System.nanoTime() + lead * 1000000L;
+        ArrayList<long[]> fr = new ArrayList<>();
+        for (long[] e : ev) {
+            if (stopFlag) break;
+            fr.add(e);
+            if (e[1] == 0 && e[2] == 0) {
+                waitUntil(start + e[0] * 1000L);
+                if (stopFlag) break;
+                injectFrame(fr);
+                fr.clear();
+            }
+        }
+        liftAll();
+    }
+
     static void play(final int slot) {
         if (state != 0) return;
         state = 2;
@@ -363,31 +414,21 @@ public class Recorder {
                 if (d == null) throw new Exception("gravação sem dispositivo");
                 loadMax(d);
                 initInject();
-                Arrays.fill(act, false);
-                curSlot = 0;
-                downTime = 0;
-                long start = System.nanoTime() + lead * 1000000L;
-                ArrayList<long[]> fr = new ArrayList<>();
-                for (long[] e : ev) {
+                int round = 0;
+                while (true) {
+                    round++;
+                    if (loop) say("Rodada " + round + "... ■ para parar.");
+                    playOnce(ev, lead);
+                    if (stopFlag || !loop) break;
+                    say("Repetindo em 2 s... ■ para parar.");
+                    for (int i = 0; i < 20 && !stopFlag; i++) Thread.sleep(100);
                     if (stopFlag) break;
-                    fr.add(e);
-                    if (e[1] == 0 && e[2] == 0) {
-                        waitUntil(start + e[0] * 1000L);
-                        if (stopFlag) break;
-                        injectFrame(fr);
-                        fr.clear();
-                    }
                 }
-                for (int i = 0; i < 10; i++) {
-                    if (act[i]) { send(1, i); act[i] = false; }
-                }
-                say(stopFlag ? "Parado." : "Fim da gravação.");
+                say(stopFlag ? "Parado." : "Fim da gravação. Aperte ▶ para refazer.");
             } catch (Throwable t) {
-                try {
-                    for (int i = 0; i < 10; i++) {
-                        if (act[i]) { send(1, i); act[i] = false; }
-                    }
-                } catch (Throwable ignored) {}
+                try { liftAll(); } catch (Throwable ignored) {}
+                imgr = null;
+                inj = null;
                 say("Erro: " + msgOf(t));
             } finally {
                 state = 0;

@@ -23,7 +23,7 @@ public class PainelService extends Service {
     WindowManager wm;
     LinearLayout panel;
     TextView status;
-    Button bSlot;
+    Button bSlot, bLoop;
     WindowManager.LayoutParams lp;
     Handler h = new Handler(Looper.getMainLooper());
     int slot = 1;
@@ -63,6 +63,33 @@ public class PainelService extends Service {
         h.postDelayed(() -> countdown(n - 1, tok, go), 1000);
     }
 
+    // espera o refazer anterior terminar; se travar, destrava a força
+    void whenIdle(final int tries, final Runnable r) {
+        if (Recorder.state == 0) { r.run(); return; }
+        if (tries <= 0) { Recorder.state = 0; r.run(); return; }
+        h.postDelayed(() -> whenIdle(tries - 1, r), 150);
+    }
+
+    void startPlay() {
+        if (!Recorder.file(slot).exists()) {
+            status.setText("Fase " + slot + " está vazia. Grave primeiro (●).");
+            return;
+        }
+        token++;
+        final int tok = token;
+        final int s = slot;
+        countdown(3, tok, () -> {
+            Recorder.setScreen(wm.getDefaultDisplay());
+            Recorder.play(s);
+        });
+    }
+
+    void key(final int code) {
+        new Thread(() -> {
+            try { Recorder.key(code); } catch (Throwable t) { Recorder.say("Erro: " + Recorder.msgOf(t)); }
+        }).start();
+    }
+
     void build() {
         wm = (WindowManager) getSystemService(WINDOW_SERVICE);
         Recorder.dir = getFilesDir();
@@ -96,15 +123,29 @@ public class PainelService extends Service {
         Button bRec = btn("●");
         Button bStop = btn("■");
         Button bPlay = btn("▶");
+        bLoop = btn("↻");
         Button bX = btn("✕");
         LinearLayout row = new LinearLayout(this);
         row.addView(bSlot);
         row.addView(bRec);
         row.addView(bStop);
         row.addView(bPlay);
+        row.addView(bLoop);
         row.addView(bX);
+
+        Button bHome = btn("⌂");
+        Button bBack = btn("◁");
+        Button bRecents = btn("▢");
+        Button bNotif = btn("⌄");
+        LinearLayout row2 = new LinearLayout(this);
+        row2.addView(bHome);
+        row2.addView(bBack);
+        row2.addView(bRecents);
+        row2.addView(bNotif);
+
         panel.addView(status);
         panel.addView(row);
+        panel.addView(row2);
 
         lp = new WindowManager.LayoutParams(WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.WRAP_CONTENT,
@@ -136,25 +177,49 @@ public class PainelService extends Service {
             countdown(3, tok, () -> Recorder.startRec(s, dev));
         });
 
+        // ▶ sempre funciona: se já está refazendo, para e recomeça do início
         bPlay.setOnClickListener(v -> {
-            if (busy()) return;
-            if (!Recorder.file(slot).exists()) { status.setText("Fase " + slot + " está vazia. Grave primeiro (●)."); return; }
-            token++;
-            final int tok = token;
-            final int s = slot;
-            countdown(3, tok, () -> {
-                Recorder.setScreen(wm.getDefaultDisplay());
-                Recorder.play(s);
-            });
+            if (Recorder.state == 1) {
+                status.setText("Pare a gravação primeiro (■).");
+            } else if (Recorder.state == 2) {
+                token++;
+                counting = false;
+                Recorder.stopPlay();
+                status.setText("Reiniciando...");
+                whenIdle(20, this::startPlay);
+            } else {
+                startPlay();
+            }
+        });
+
+        bLoop.setOnClickListener(v -> {
+            Recorder.loop = !Recorder.loop;
+            bLoop.setText(Recorder.loop ? "↻✓" : "↻");
+            status.setText(Recorder.loop ? "Repetir sozinho: LIGADO" : "Repetir sozinho: desligado");
         });
 
         bStop.setOnClickListener(v -> {
             token++;
             counting = false;
-            if (Recorder.state == 1) Recorder.stopRec();
-            else if (Recorder.state == 2) Recorder.stopPlay();
-            else status.setText("Parado.");
+            if (Recorder.state == 1) {
+                Recorder.stopRec();
+                // se a gravação travar ao parar, libera depois de 3 s
+                h.postDelayed(() -> {
+                    if (Recorder.state == 1) { Recorder.state = 0; status.setText("Gravação encerrada."); }
+                }, 3000);
+            } else if (Recorder.state == 2) {
+                Recorder.stopPlay();
+            } else {
+                status.setText("Parado.");
+            }
         });
+
+        bHome.setOnClickListener(v -> key(3));
+        bBack.setOnClickListener(v -> key(4));
+        bRecents.setOnClickListener(v -> key(187));
+        bNotif.setOnClickListener(v -> new Thread(() -> {
+            try { Recorder.run("cmd statusbar expand-notifications"); } catch (Throwable t) { Recorder.say("Erro: " + Recorder.msgOf(t)); }
+        }).start());
 
         bX.setOnClickListener(v -> stopSelf());
     }

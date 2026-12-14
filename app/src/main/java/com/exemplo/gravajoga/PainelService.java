@@ -142,7 +142,10 @@ public class PainelService extends Service {
             token++;
             final int tok = token;
             final int s = slot;
-            countdown(3, tok, () -> Recorder.play(s));
+            countdown(3, tok, () -> {
+                Recorder.setScreen(wm.getDefaultDisplay());
+                Recorder.play(s);
+            });
         });
 
         bStop.setOnClickListener(v -> {

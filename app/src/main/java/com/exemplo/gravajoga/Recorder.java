@@ -1,6 +1,10 @@
 package com.exemplo.gravajoga;
 
-import java.io.BufferedOutputStream;
+import android.os.IBinder;
+import android.os.SystemClock;
+import android.view.Display;
+import android.view.InputDevice;
+import android.view.MotionEvent;
 import java.io.BufferedReader;
 import java.io.BufferedWriter;
 import java.io.ByteArrayOutputStream;
@@ -10,18 +14,21 @@ import java.io.FileWriter;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
-import java.io.OutputStream;
+import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.util.ArrayList;
-import java.util.HashSet;
+import java.util.Arrays;
 import java.util.List;
-import java.util.Set;
 import java.util.concurrent.locks.LockSupport;
+import org.lsposed.hiddenapibypass.HiddenApiBypass;
 import rikka.shizuku.Shizuku;
+import rikka.shizuku.ShizukuBinderWrapper;
+import rikka.shizuku.SystemServiceHelper;
 
-// Grava e refaz eventos brutos da tela de toque (/dev/input/eventN) usando o Shizuku.
+// GRAVA os eventos brutos da tela de toque (leitura via Shizuku)
+// e REFAZ injetando MotionEvents pelo InputManager (multitoque) via Shizuku.
 public class Recorder {
     static boolean is64 = android.os.Process.is64Bit();
     static volatile int state = 0;           // 0 parado, 1 gravando, 2 refazendo
@@ -29,6 +36,18 @@ public class Recorder {
     static Process proc;
     static File dir;
     static Listener listener;
+
+    // tela (para converter coordenadas do sensor em pixels)
+    static int sw = 0, sh = 0, rot = 0, maxX = 0, maxY = 0;
+
+    // injecao
+    static Object imgr;
+    static Method inj;
+    static int devId = 0;
+    static boolean[] act = new boolean[10];
+    static int[] rx = new int[10], ry = new int[10];
+    static int curSlot = 0;
+    static long downTime = 0;
 
     interface Listener { void msg(String s); }
 
@@ -39,8 +58,12 @@ public class Recorder {
 
     static File file(int slot) { return new File(dir, "rec_" + slot + ".txt"); }
 
-    // tamanho de um input_event (depende se o shell do sistema e 32 ou 64 bits)
     static int rec() { return is64 ? 24 : 16; }
+
+    static String msgOf(Throwable t) {
+        while (t instanceof InvocationTargetException && t.getCause() != null) t = t.getCause();
+        return t.getClass().getSimpleName() + ": " + t.getMessage();
+    }
 
     // roda um comando no shell com permissao do Shizuku
     static Process sh(String cmd) throws Exception {
@@ -49,18 +72,23 @@ public class Recorder {
         return (Process) m.invoke(null, new Object[]{new String[]{"sh", "-c", cmd}, null, null});
     }
 
+    static String run(String cmd) throws Exception {
+        Process p = sh(cmd);
+        InputStream in = p.getInputStream();
+        ByteArrayOutputStream o = new ByteArrayOutputStream();
+        byte[] buf = new byte[4096];
+        int n;
+        while ((n = in.read(buf)) > 0) o.write(buf, 0, n);
+        p.destroy();
+        return o.toString("UTF-8");
+    }
+
     // pergunta ao proprio shell se ele e 32 ou 64 bits
     static void detectBits() {
         try {
-            Process p = sh("getconf LONG_BIT");
-            BufferedReader r = new BufferedReader(new InputStreamReader(p.getInputStream()));
-            String l = r.readLine();
-            if (l != null) {
-                l = l.trim();
-                if (l.equals("64")) is64 = true;
-                else if (l.equals("32")) is64 = false;
-            }
-            p.destroy();
+            String l = run("getconf LONG_BIT").trim();
+            if (l.equals("64")) is64 = true;
+            else if (l.equals("32")) is64 = false;
         } catch (Exception ignored) {}
     }
 
@@ -83,22 +111,6 @@ public class Recorder {
         } catch (Exception ex) {
             return "";
         }
-    }
-
-    // le o que o comando escreve no erro, em segundo plano
-    static StringBuffer drain(final Process p) {
-        final StringBuffer sb = new StringBuffer();
-        Thread t = new Thread(() -> {
-            try {
-                InputStream e = p.getErrorStream();
-                byte[] x = new byte[256];
-                int n;
-                while ((n = e.read(x)) > 0) sb.append(new String(x, 0, n));
-            } catch (Exception ignored) {}
-        });
-        t.setDaemon(true);
-        t.start();
-        return sb;
     }
 
     // ---------- GRAVAR ----------
@@ -142,7 +154,7 @@ public class Recorder {
             if (ev.isEmpty()) { say("Nada foi gravado. Toque na tela do jogo durante a gravação."); return; }
             try {
                 save(slot, dev, leadMs, ev);
-                say("Fase " + slot + " salva (" + ev.size() + " eventos, " + (is64 ? "64" : "32") + " bits). Aperte ▶ no início da fase.");
+                say("Fase " + slot + " salva (" + ev.size() + " eventos). Aperte ▶ no início da fase.");
             } catch (Exception e) {
                 say("Erro ao salvar: " + e.getMessage());
             }
@@ -186,15 +198,138 @@ public class Recorder {
         w.close();
     }
 
-    // ---------- REFAZER ----------
-    static void put(ByteArrayOutputStream o, int type, int code, int value) {
-        int r = rec();
-        ByteBuffer bb = ByteBuffer.allocate(r).order(ByteOrder.LITTLE_ENDIAN);
-        if (is64) { bb.putLong(0); bb.putLong(0); } else { bb.putInt(0); bb.putInt(0); }
-        bb.putShort((short) type);
-        bb.putShort((short) code);
-        bb.putInt(value);
-        o.write(bb.array(), 0, r);
+    // ---------- REFAZER (injecao pelo InputManager) ----------
+    static void setScreen(Display d) {
+        android.util.DisplayMetrics dm = new android.util.DisplayMetrics();
+        d.getRealMetrics(dm);
+        sw = dm.widthPixels;
+        sh = dm.heightPixels;
+        rot = d.getRotation();
+    }
+
+    static int parseMax(String z, String key) {
+        int i = z.indexOf(key);
+        if (i < 0) return 0;
+        int m = z.indexOf("max", i);
+        if (m < 0) return 0;
+        int j = m + 3, k = j;
+        while (k < z.length() && Character.isDigit(z.charAt(k))) k++;
+        try { return Integer.parseInt(z.substring(j, k)); } catch (Exception e) { return 0; }
+    }
+
+    static void loadMax(String dev) throws Exception {
+        String z = run("getevent -p " + dev).replace(" ", "");
+        maxX = parseMax(z, "0035:value");
+        maxY = parseMax(z, "0036:value");
+        if (maxX <= 0 || maxY <= 0) throw new Exception("nao achei o tamanho da tela de toque");
+    }
+
+    static void initInject() throws Exception {
+        if (imgr != null) return;
+        try { HiddenApiBypass.addHiddenApiExemptions("L"); } catch (Throwable ignored) {}
+        IBinder b = new ShizukuBinderWrapper(SystemServiceHelper.getSystemService("input"));
+        Class<?> stub = Class.forName("android.hardware.input.IInputManager$Stub");
+        Object o = stub.getMethod("asInterface", IBinder.class).invoke(null, b);
+        Method found = null;
+        for (Method m : Class.forName("android.hardware.input.IInputManager").getMethods()) {
+            if (m.getName().equals("injectInputEvent") && m.getParameterTypes().length == 2) found = m;
+        }
+        if (found == null) throw new Exception("injectInputEvent nao encontrado");
+        inj = found;
+        imgr = o;
+        devId = 0;
+        for (int id : InputDevice.getDeviceIds()) {
+            InputDevice d = InputDevice.getDevice(id);
+            if (d != null && (d.getSources() & InputDevice.SOURCE_TOUCHSCREEN) == InputDevice.SOURCE_TOUCHSCREEN) {
+                devId = id;
+                break;
+            }
+        }
+    }
+
+    // converte a posicao do sensor (0..max) em pixels da tela na rotacao atual
+    static float[] map(int x, int y) {
+        float nx = x / (float) Math.max(1, maxX);
+        float ny = y / (float) Math.max(1, maxY);
+        boolean even = (rot == 0 || rot == 2);
+        int wn = even ? sw : sh;
+        int hn = even ? sh : sw;
+        float px = nx * wn, py = ny * hn;
+        switch (rot) {
+            case 1: return new float[]{py, wn - px};
+            case 2: return new float[]{wn - px, hn - py};
+            case 3: return new float[]{hn - py, px};
+            default: return new float[]{px, py};
+        }
+    }
+
+    // kind: 0 = dedo desce, 1 = dedo sobe, 2 = mover
+    static void send(int kind, int slot) throws Exception {
+        int n = 0, idx = 0;
+        for (int i = 0; i < 10; i++) {
+            if (act[i]) { if (i == slot) idx = n; n++; }
+        }
+        if (n == 0) return;
+        MotionEvent.PointerProperties[] pp = new MotionEvent.PointerProperties[n];
+        MotionEvent.PointerCoords[] pc = new MotionEvent.PointerCoords[n];
+        int k = 0;
+        for (int i = 0; i < 10; i++) {
+            if (!act[i]) continue;
+            pp[k] = new MotionEvent.PointerProperties();
+            pp[k].id = i;
+            pp[k].toolType = MotionEvent.TOOL_TYPE_FINGER;
+            pc[k] = new MotionEvent.PointerCoords();
+            float[] xy = map(rx[i], ry[i]);
+            pc[k].x = xy[0];
+            pc[k].y = xy[1];
+            pc[k].pressure = 1f;
+            pc[k].size = 1f;
+            k++;
+        }
+        int action;
+        if (kind == 2) action = MotionEvent.ACTION_MOVE;
+        else if (kind == 0) action = n == 1 ? MotionEvent.ACTION_DOWN : (MotionEvent.ACTION_POINTER_DOWN | (idx << MotionEvent.ACTION_POINTER_INDEX_SHIFT));
+        else action = n == 1 ? MotionEvent.ACTION_UP : (MotionEvent.ACTION_POINTER_UP | (idx << MotionEvent.ACTION_POINTER_INDEX_SHIFT));
+        long now = SystemClock.uptimeMillis();
+        if (kind == 0 && n == 1) downTime = now;
+        MotionEvent ev = MotionEvent.obtain(downTime, now, action, n, pp, pc, 0, 0, 1f, 1f, devId, 0, InputDevice.SOURCE_TOUCHSCREEN, 0);
+        inj.invoke(imgr, ev, 0);
+        ev.recycle();
+    }
+
+    // um quadro de eventos brutos (ate o SYN) vira DOWN / UP / MOVE
+    static void injectFrame(List<long[]> fr) throws Exception {
+        List<Integer> starts = new ArrayList<>();
+        List<Integer> ends = new ArrayList<>();
+        boolean moved = false;
+        for (long[] e : fr) {
+            int type = (int) e[1], code = (int) e[2], val = (int) e[3];
+            if (type != 3) continue;
+            if (code == 0x2f) {
+                curSlot = Math.max(0, Math.min(9, val));
+            } else if (code == 0x39) {
+                if (val == -1) {
+                    if (act[curSlot] && !ends.contains(curSlot)) ends.add(curSlot);
+                } else {
+                    if (!act[curSlot] && !starts.contains(curSlot)) starts.add(curSlot);
+                }
+            } else if (code == 0x35) {
+                rx[curSlot] = val;
+                moved = true;
+            } else if (code == 0x36) {
+                ry[curSlot] = val;
+                moved = true;
+            }
+        }
+        for (int s : ends) {
+            send(1, s);
+            act[s] = false;
+        }
+        for (int s : starts) {
+            act[s] = true;
+            send(0, s);
+        }
+        if (starts.isEmpty() && ends.isEmpty() && moved) send(2, -1);
     }
 
     static void waitUntil(long t) {
@@ -212,9 +347,6 @@ public class Recorder {
         stopFlag = false;
         say("Refazendo a fase " + slot + "... não toque na tela. ■ para parar.");
         new Thread(() -> {
-            Process p = null;
-            OutputStream os = null;
-            StringBuffer eb = null;
             try {
                 ArrayList<long[]> ev = new ArrayList<>();
                 long lead = 0;
@@ -228,49 +360,36 @@ public class Recorder {
                     else if (s.length == 4) ev.add(new long[]{Long.parseLong(s[0]), Long.parseLong(s[1]), Long.parseLong(s[2]), Long.parseLong(s[3])});
                 }
                 r.close();
-                detectBits();
-                p = sh("cat > " + d);
-                eb = drain(p);
-                os = new BufferedOutputStream(p.getOutputStream(), 8192);
+                if (d == null) throw new Exception("gravação sem dispositivo");
+                loadMax(d);
+                initInject();
+                Arrays.fill(act, false);
+                curSlot = 0;
+                downTime = 0;
                 long start = System.nanoTime() + lead * 1000000L;
-                Set<Integer> active = new HashSet<>();
-                int cur = 0;
-                ByteArrayOutputStream fb = new ByteArrayOutputStream();
+                ArrayList<long[]> fr = new ArrayList<>();
                 for (long[] e : ev) {
                     if (stopFlag) break;
-                    int type = (int) e[1], code = (int) e[2], val = (int) e[3];
-                    put(fb, type, code, val);
-                    if (type == 3 && code == 0x2f) cur = val;
-                    if (type == 3 && code == 0x39) {
-                        if (val != -1) active.add(cur); else active.remove(cur);
-                    }
-                    if (type == 0 && code == 0) {
+                    fr.add(e);
+                    if (e[1] == 0 && e[2] == 0) {
                         waitUntil(start + e[0] * 1000L);
                         if (stopFlag) break;
-                        os.write(fb.toByteArray());
-                        os.flush();
-                        fb.reset();
+                        injectFrame(fr);
+                        fr.clear();
                     }
                 }
-                // levanta qualquer dedo que ficou apertado
-                fb.reset();
-                for (int sl : active) {
-                    put(fb, 3, 0x2f, sl);
-                    put(fb, 3, 0x39, -1);
-                }
-                if (!active.isEmpty()) {
-                    put(fb, 1, 0x14a, 0);
-                    put(fb, 0, 0, 0);
-                    os.write(fb.toByteArray());
-                    os.flush();
+                for (int i = 0; i < 10; i++) {
+                    if (act[i]) { send(1, i); act[i] = false; }
                 }
                 say(stopFlag ? "Parado." : "Fim da gravação.");
-            } catch (Exception e) {
-                try { Thread.sleep(300); } catch (Exception ignored) {}
-                say("Erro: " + e.getMessage() + (eb != null && eb.length() > 0 ? " | " + eb : "") + " [" + (is64 ? "64" : "32") + " bits]");
+            } catch (Throwable t) {
+                try {
+                    for (int i = 0; i < 10; i++) {
+                        if (act[i]) { send(1, i); act[i] = false; }
+                    }
+                } catch (Throwable ignored) {}
+                say("Erro: " + msgOf(t));
             } finally {
-                try { if (os != null) os.close(); } catch (Exception ignored) {}
-                try { if (p != null) p.destroy(); } catch (Exception ignored) {}
                 state = 0;
             }
         }).start();

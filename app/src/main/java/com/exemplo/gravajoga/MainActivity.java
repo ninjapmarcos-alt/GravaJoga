@@ -20,6 +20,7 @@ import rikka.shizuku.Shizuku;
 
 public class MainActivity extends Activity {
     TextView st;
+    int capTok = 0;
     final Shizuku.OnRequestPermissionResultListener lis = (code, res) -> runOnUiThread(this::refresh);
 
     TextView tv(String s, LinearLayout l) {
@@ -45,6 +46,38 @@ public class MainActivity extends Activity {
         } catch (Exception e) {
             return false;
         }
+    }
+
+    // texto do botao de uma tecla: nome da acao + tecla atual
+    void label(Button b, int i) {
+        int code = getSharedPreferences("c", 0).getInt("k_" + Keys.ACTIONS[i], -1);
+        b.setText(Keys.LABELS[i] + ": " + Keys.keyName(code));
+    }
+
+    // espera 10 s pela proxima tecla apertada (teclado, volume, controle) e guarda
+    void capture(final Button b, final int i) {
+        if (!shizukuOk()) {
+            Toast.makeText(this, "Falta o Shizuku (passo 1)", Toast.LENGTH_LONG).show();
+            return;
+        }
+        final int tok = ++capTok;
+        b.setText("Aperte a tecla agora... (10 s)");
+        String touchDev = getSharedPreferences("c", 0).getString("dev", null);
+        Keys.start(touchDev, code -> runOnUiThread(() -> {
+            if (tok != capTok) return;
+            capTok++;
+            Keys.stop();
+            getSharedPreferences("c", 0).edit().putInt("k_" + Keys.ACTIONS[i], code).apply();
+            label(b, i);
+            Toast.makeText(this, "Tecla definida: " + Keys.keyName(code) + ". Aperte o passo 4 de novo para valer.", Toast.LENGTH_LONG).show();
+        }));
+        b.postDelayed(() -> {
+            if (tok == capTok) {
+                capTok++;
+                Keys.stop();
+                label(b, i);
+            }
+        }, 10000);
     }
 
     @Override protected void onCreate(Bundle b) {
@@ -99,10 +132,26 @@ public class MainActivity extends Activity {
             } else if (sp.getString("dev", null) == null) {
                 Toast.makeText(this, "Falta detectar a tela de toque (passo 3)", Toast.LENGTH_LONG).show();
             } else {
+                Keys.stop();
                 startForegroundService(new Intent(this, PainelService.class));
                 moveTaskToBack(true);
             }
         });
+
+        tv("Teclas (teclado de PC, volume, botões de controle):", l);
+        tv("Toque num botão e aperte a tecla. Segure o botão para apagar. Depois aperte o passo 4.", l);
+        for (int i = 0; i < Keys.ACTIONS.length; i++) {
+            final int idx = i;
+            final String act = Keys.ACTIONS[i];
+            final Button kb = bt("", l, null);
+            label(kb, idx);
+            kb.setOnClickListener(v -> capture(kb, idx));
+            kb.setOnLongClickListener(v -> {
+                getSharedPreferences("c", 0).edit().remove("k_" + act).apply();
+                label(kb, idx);
+                return true;
+            });
+        }
 
         setContentView(sv);
         refresh();

@@ -38,6 +38,7 @@ public class Recorder {
     static volatile int state = 0;           // 0 parado, 1 gravando (ou preparando), 2 refazendo (ou preparando)
     static volatile boolean stopFlag = false;
     static volatile boolean loop = false;    // repetir sozinho ao terminar
+    static volatile boolean skipTrim = false; // parou por tecla: nao precisa cortar o ultimo toque
     static volatile boolean recGo = false;   // a contagem acabou: pode gravar
     static volatile boolean playGo = false;  // a contagem acabou: pode refazer
     static volatile long recT0 = 0, playT0 = 0;
@@ -47,7 +48,7 @@ public class Recorder {
     static Listener listener;
 
     // medidor de atraso do refazer (em microssegundos)
-    static long nFr = 0, sumLateUs = 0, maxLateUs = 0, firstLateUs = 0;
+    static long nFr = 0, sumLateUs = 0, firstLateUs = 0;
     static boolean firstSet = false;
 
     // tela (para converter coordenadas do sensor em pixels)
@@ -139,6 +140,7 @@ public class Recorder {
         state = 1;
         stopFlag = false;
         recGo = false;
+        skipTrim = false;
         new Thread(() -> {
             prio();
             ArrayList<long[]> ev = new ArrayList<>();
@@ -173,7 +175,7 @@ public class Recorder {
             }
             state = 0;
             if (!err.isEmpty()) { say("Erro: " + err); return; }
-            trim(ev);
+            if (!skipTrim) trim(ev);
             if (ev.isEmpty()) { say("Nada foi gravado. Toque na tela do jogo durante a gravação."); return; }
             try {
                 save(slot, dev, leadMs, ev);
@@ -419,7 +421,6 @@ public class Recorder {
                 if (late < 0) late = 0;
                 nFr++;
                 sumLateUs += late;
-                if (late > maxLateUs) maxLateUs = late;
                 if (!firstSet) { firstLateUs = late; firstSet = true; }
             }
         }
@@ -456,7 +457,7 @@ public class Recorder {
                 if (stopFlag) { say("Parado."); return; }
                 say("Refazendo a fase " + slot + "... não toque na tela. ■ para parar.");
 
-                nFr = 0; sumLateUs = 0; maxLateUs = 0; firstLateUs = 0; firstSet = false;
+                nFr = 0; sumLateUs = 0; firstLateUs = 0; firstSet = false;
                 long base = playT0;
                 int round = 0;
                 while (true) {
@@ -470,7 +471,7 @@ public class Recorder {
                     base = System.nanoTime();
                 }
                 String m = nFr > 0
-                    ? " Atraso: médio " + ms(sumLateUs / nFr) + " ms, máx " + ms(maxLateUs) + " ms, 1º toque +" + ms(firstLateUs) + " ms (" + nFr + " quadros)."
+                    ? " Atraso: médio " + ms(sumLateUs / nFr) + " ms, 1º toque +" + ms(firstLateUs) + " ms (" + nFr + " quadros)."
                     : "";
                 say((stopFlag ? "Parado." : "Fim da gravação. Aperte ▶ para refazer.") + m);
             } catch (Throwable t) {

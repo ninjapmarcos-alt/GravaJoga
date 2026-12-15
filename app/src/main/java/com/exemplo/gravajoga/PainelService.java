@@ -25,6 +25,7 @@ public class PainelService extends Service {
     TextView status;
     Button bSlot, bLoop;
     WindowManager.LayoutParams lp;
+    SharedPreferences sp;
     Handler h = new Handler(Looper.getMainLooper());
     int slot = 1;
     int token = 0;
@@ -33,6 +34,7 @@ public class PainelService extends Service {
     @Override public IBinder onBind(Intent i) { return null; }
 
     @Override public int onStartCommand(Intent i, int f, int id) {
+        sp = getSharedPreferences("c", 0);
         NotificationManager nm = getSystemService(NotificationManager.class);
         nm.createNotificationChannel(new NotificationChannel("g", "Grava Joga", NotificationManager.IMPORTANCE_LOW));
         Notification n = new Notification.Builder(this, "g")
@@ -41,6 +43,7 @@ public class PainelService extends Service {
             .build();
         startForeground(1, n);
         if (panel == null) build();
+        refreshKeys();
         return START_NOT_STICKY;
     }
 
@@ -90,10 +93,111 @@ public class PainelService extends Service {
         }).start();
     }
 
+    // ---------- acoes (usadas pelos botoes E pelas teclas) ----------
+    void actSlot() {
+        if (busy()) return;
+        slot = slot % 5 + 1;
+        sp.edit().putInt("slot", slot).apply();
+        bSlot.setText("F" + slot);
+        status.setText("Fase " + slot + (Recorder.file(slot).exists() ? ": tem gravação" : ": vazia"));
+    }
+
+    // ●: o leitor de toques liga já no começo da contagem; o tempo só começa a contar no fim dela
+    void actRec() {
+        if (busy()) return;
+        final String dev = sp.getString("dev", null);
+        if (dev == null) { status.setText("Abra o app e detecte a tela de toque primeiro."); return; }
+        token++;
+        final int tok = token;
+        final int s = slot;
+        Recorder.armRec(s, dev);
+        countdown(3, tok, () -> Recorder.beginRec(s));
+    }
+
+    // ▶ sempre funciona: se já está refazendo, para e recomeça do início
+    void actPlay() {
+        if (Recorder.state == 1) {
+            status.setText("Pare a gravação primeiro (■).");
+        } else if (Recorder.state == 2) {
+            token++;
+            counting = false;
+            Recorder.stopPlay();
+            status.setText("Reiniciando...");
+            whenIdle(20, this::startPlay);
+        } else {
+            startPlay();
+        }
+    }
+
+    void actLoop() {
+        Recorder.loop = !Recorder.loop;
+        bLoop.setText(Recorder.loop ? "↻✓" : "↻");
+        status.setText(Recorder.loop ? "Repetir sozinho: LIGADO" : "Repetir sozinho: desligado");
+    }
+
+    // fromKey: parou por tecla, entao nao há toque no botão ■ para cortar do fim da gravação
+    void actStop(boolean fromKey) {
+        token++;
+        counting = false;
+        if (Recorder.state == 1) {
+            Recorder.skipTrim = fromKey;
+            Recorder.stopRec();
+            // se a gravação travar ao parar, libera depois de 3 s
+            h.postDelayed(() -> {
+                if (Recorder.state == 1) { Recorder.state = 0; status.setText("Gravação encerrada."); }
+            }, 3000);
+        } else if (Recorder.state == 2) {
+            Recorder.stopPlay();
+        } else {
+            status.setText("Parado.");
+        }
+    }
+
+    void actNotif() {
+        new Thread(() -> {
+            try { Recorder.run("cmd statusbar expand-notifications"); } catch (Throwable t) { Recorder.say("Erro: " + Recorder.msgOf(t)); }
+        }).start();
+    }
+
+    void doAction(String a, boolean fromKey) {
+        switch (a) {
+            case "rec": actRec(); break;
+            case "stop": actStop(fromKey); break;
+            case "play": actPlay(); break;
+            case "loop": actLoop(); break;
+            case "slot": actSlot(); break;
+            case "home": key(3); break;
+            case "back": key(4); break;
+            case "recents": key(187); break;
+            case "notif": actNotif(); break;
+            default: break;
+        }
+    }
+
+    // ---------- teclas configuradas ----------
+    void onKey(int code) {
+        if (panel == null) return;
+        for (String a : Keys.ACTIONS) {
+            if (sp.getInt("k_" + a, -1) == code) {
+                doAction(a, true);
+                return;
+            }
+        }
+    }
+
+    // so liga o leitor de teclas se existir alguma tecla configurada
+    void refreshKeys() {
+        Keys.stop();
+        boolean any = false;
+        for (String a : Keys.ACTIONS) {
+            if (sp.getInt("k_" + a, -1) != -1) any = true;
+        }
+        if (any) Keys.start(sp.getString("dev", null), code -> h.post(() -> onKey(code)));
+    }
+
     void build() {
         wm = (WindowManager) getSystemService(WINDOW_SERVICE);
         Recorder.dir = getFilesDir();
-        final SharedPreferences sp = getSharedPreferences("c", 0);
         slot = sp.getInt("slot", 1);
 
         panel = new LinearLayout(this);
@@ -159,75 +263,21 @@ public class PainelService extends Service {
 
         Recorder.listener = s -> h.post(() -> { if (status != null) status.setText(s); });
 
-        bSlot.setOnClickListener(v -> {
-            if (busy()) return;
-            slot = slot % 5 + 1;
-            sp.edit().putInt("slot", slot).apply();
-            bSlot.setText("F" + slot);
-            status.setText("Fase " + slot + (Recorder.file(slot).exists() ? ": tem gravação" : ": vazia"));
-        });
-
-        // ●: o leitor de toques liga já no começo da contagem; o tempo só começa a contar no fim dela
-        bRec.setOnClickListener(v -> {
-            if (busy()) return;
-            final String dev = sp.getString("dev", null);
-            if (dev == null) { status.setText("Abra o app e detecte a tela de toque primeiro."); return; }
-            token++;
-            final int tok = token;
-            final int s = slot;
-            Recorder.armRec(s, dev);
-            countdown(3, tok, () -> Recorder.beginRec(s));
-        });
-
-        // ▶ sempre funciona: se já está refazendo, para e recomeça do início
-        bPlay.setOnClickListener(v -> {
-            if (Recorder.state == 1) {
-                status.setText("Pare a gravação primeiro (■).");
-            } else if (Recorder.state == 2) {
-                token++;
-                counting = false;
-                Recorder.stopPlay();
-                status.setText("Reiniciando...");
-                whenIdle(20, this::startPlay);
-            } else {
-                startPlay();
-            }
-        });
-
-        bLoop.setOnClickListener(v -> {
-            Recorder.loop = !Recorder.loop;
-            bLoop.setText(Recorder.loop ? "↻✓" : "↻");
-            status.setText(Recorder.loop ? "Repetir sozinho: LIGADO" : "Repetir sozinho: desligado");
-        });
-
-        bStop.setOnClickListener(v -> {
-            token++;
-            counting = false;
-            if (Recorder.state == 1) {
-                Recorder.stopRec();
-                // se a gravação travar ao parar, libera depois de 3 s
-                h.postDelayed(() -> {
-                    if (Recorder.state == 1) { Recorder.state = 0; status.setText("Gravação encerrada."); }
-                }, 3000);
-            } else if (Recorder.state == 2) {
-                Recorder.stopPlay();
-            } else {
-                status.setText("Parado.");
-            }
-        });
-
+        bSlot.setOnClickListener(v -> actSlot());
+        bRec.setOnClickListener(v -> actRec());
+        bStop.setOnClickListener(v -> actStop(false));
+        bPlay.setOnClickListener(v -> actPlay());
+        bLoop.setOnClickListener(v -> actLoop());
         bHome.setOnClickListener(v -> key(3));
         bBack.setOnClickListener(v -> key(4));
         bRecents.setOnClickListener(v -> key(187));
-        bNotif.setOnClickListener(v -> new Thread(() -> {
-            try { Recorder.run("cmd statusbar expand-notifications"); } catch (Throwable t) { Recorder.say("Erro: " + Recorder.msgOf(t)); }
-        }).start());
-
+        bNotif.setOnClickListener(v -> actNotif());
         bX.setOnClickListener(v -> stopSelf());
     }
 
     @Override public void onDestroy() {
         token++;
+        Keys.stop();
         if (Recorder.state == 1) Recorder.stopRec();
         if (Recorder.state == 2) Recorder.stopPlay();
         Recorder.listener = null;

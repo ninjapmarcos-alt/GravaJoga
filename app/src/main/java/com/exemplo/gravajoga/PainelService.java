@@ -70,6 +70,7 @@ public class PainelService extends Service {
         h.postDelayed(() -> whenIdle(tries - 1, r), 150);
     }
 
+    // a preparacao (shell, InputManager, arquivo) roda durante a contagem
     void startPlay() {
         if (!Recorder.file(slot).exists()) {
             status.setText("Fase " + slot + " está vazia. Grave primeiro (●).");
@@ -78,10 +79,9 @@ public class PainelService extends Service {
         token++;
         final int tok = token;
         final int s = slot;
-        countdown(3, tok, () -> {
-            Recorder.setScreen(wm.getDefaultDisplay());
-            Recorder.play(s);
-        });
+        Recorder.setScreen(wm.getDefaultDisplay());
+        Recorder.armPlay(s);
+        countdown(3, tok, () -> Recorder.beginPlay());
     }
 
     void key(final int code) {
@@ -167,6 +167,7 @@ public class PainelService extends Service {
             status.setText("Fase " + slot + (Recorder.file(slot).exists() ? ": tem gravação" : ": vazia"));
         });
 
+        // ●: o leitor de toques liga já no começo da contagem; o tempo só começa a contar no fim dela
         bRec.setOnClickListener(v -> {
             if (busy()) return;
             final String dev = sp.getString("dev", null);
@@ -174,7 +175,8 @@ public class PainelService extends Service {
             token++;
             final int tok = token;
             final int s = slot;
-            countdown(3, tok, () -> Recorder.startRec(s, dev));
+            Recorder.armRec(s, dev);
+            countdown(3, tok, () -> Recorder.beginRec(s));
         });
 
         // ▶ sempre funciona: se já está refazendo, para e recomeça do início

@@ -22,6 +22,7 @@ import java.nio.ByteOrder;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Locale;
 import java.util.concurrent.locks.LockSupport;
 import org.lsposed.hiddenapibypass.HiddenApiBypass;
 import rikka.shizuku.Shizuku;
@@ -30,15 +31,24 @@ import rikka.shizuku.SystemServiceHelper;
 
 // GRAVA os eventos brutos da tela de toque (leitura via Shizuku)
 // e REFAZ injetando MotionEvents pelo InputManager (multitoque) via Shizuku.
+// Tudo que e lento (abrir o shell, achar o InputManager, ler o arquivo) acontece
+// durante a contagem de 3 s, para a gravacao/refacao comecar sem atraso.
 public class Recorder {
     static boolean is64 = android.os.Process.is64Bit();
-    static volatile int state = 0;           // 0 parado, 1 gravando, 2 refazendo
+    static volatile int state = 0;           // 0 parado, 1 gravando (ou preparando), 2 refazendo (ou preparando)
     static volatile boolean stopFlag = false;
     static volatile boolean loop = false;    // repetir sozinho ao terminar
+    static volatile boolean recGo = false;   // a contagem acabou: pode gravar
+    static volatile boolean playGo = false;  // a contagem acabou: pode refazer
+    static volatile long recT0 = 0, playT0 = 0;
     static Process proc;
     static InputStream recIn;
     static File dir;
     static Listener listener;
+
+    // medidor de atraso do refazer (em microssegundos)
+    static long nFr = 0, sumLateUs = 0, maxLateUs = 0, firstLateUs = 0;
+    static boolean firstSet = false;
 
     // tela (para converter coordenadas do sensor em pixels)
     static int sw = 0, sh = 0, rot = 0, maxX = 0, maxY = 0;
@@ -62,6 +72,12 @@ public class Recorder {
     static File file(int slot) { return new File(dir, "rec_" + slot + ".txt"); }
 
     static int rec() { return is64 ? 24 : 16; }
+
+    static String ms(long us) { return String.format(Locale.US, "%.1f", us / 1000.0); }
+
+    static void prio() {
+        try { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_AUDIO); } catch (Throwable ignored) {}
+    }
 
     static String msgOf(Throwable t) {
         while (t instanceof InvocationTargetException && t.getCause() != null) t = t.getCause();
@@ -117,13 +133,14 @@ public class Recorder {
     }
 
     // ---------- GRAVAR ----------
-    static void startRec(final int slot, final String dev) {
+    // Liga o leitor de toques JA no começo da contagem; so guarda o que chega depois de beginRec().
+    static void armRec(final int slot, final String dev) {
         if (state != 0) return;
         state = 1;
         stopFlag = false;
-        say("Gravando a fase " + slot + "... jogue! Aperte ■ para parar.");
+        recGo = false;
         new Thread(() -> {
-            long t0 = System.nanoTime();
+            prio();
             ArrayList<long[]> ev = new ArrayList<>();
             long leadMs = 0;
             String err = "";
@@ -135,6 +152,8 @@ public class Recorder {
                 byte[] b = new byte[rec()];
                 long first = -1;
                 while (readFully(in, b)) {
+                    long arrive = System.nanoTime();
+                    if (!recGo) continue;
                     ByteBuffer bb = ByteBuffer.wrap(b).order(ByteOrder.LITTLE_ENDIAN);
                     long sec = is64 ? bb.getLong() : bb.getInt();
                     long usec = is64 ? bb.getLong() : bb.getInt();
@@ -144,7 +163,7 @@ public class Recorder {
                     long ts = sec * 1000000L + usec;
                     if (first < 0) {
                         first = ts;
-                        leadMs = (System.nanoTime() - t0) / 1000000L;
+                        leadMs = Math.max(0, (arrive - recT0) / 1000000L);
                     }
                     ev.add(new long[]{ts - first, type, code, val});
                 }
@@ -163,6 +182,13 @@ public class Recorder {
                 say("Erro ao salvar: " + e.getMessage());
             }
         }).start();
+    }
+
+    // a contagem acabou: o tempo da gravacao comeca a contar agora
+    static void beginRec(int slot) {
+        recT0 = System.nanoTime();
+        recGo = true;
+        say("Gravando a fase " + slot + "... jogue! Aperte ■ para parar.");
     }
 
     static void stopRec() {
@@ -357,11 +383,12 @@ public class Recorder {
         if (starts.isEmpty() && ends.isEmpty() && moved) send(2, -1);
     }
 
+    // espera ate o instante t: dorme enquanto falta bastante, depois fica em loop curto (precisao)
     static void waitUntil(long t) {
         long d;
         while ((d = t - System.nanoTime()) > 0) {
             if (stopFlag) return;
-            if (d > 2000000L) LockSupport.parkNanos(d - 1000000L);
+            if (d > 3000000L) LockSupport.parkNanos(d - 2000000L);
             else Thread.yield();
         }
     }
@@ -372,32 +399,42 @@ public class Recorder {
         }
     }
 
-    // refaz a gravacao uma vez
-    static void playOnce(List<long[]> ev, long lead) throws Exception {
+    // refaz a gravacao uma vez; mede o atraso de cada quadro
+    static void playOnce(List<long[]> ev, long lead, long base) throws Exception {
         Arrays.fill(act, false);
         curSlot = 0;
         downTime = 0;
-        long start = System.nanoTime() + lead * 1000000L;
+        long start = base + lead * 1000000L;
         ArrayList<long[]> fr = new ArrayList<>();
         for (long[] e : ev) {
             if (stopFlag) break;
             fr.add(e);
             if (e[1] == 0 && e[2] == 0) {
-                waitUntil(start + e[0] * 1000L);
+                long target = start + e[0] * 1000L;
+                waitUntil(target);
                 if (stopFlag) break;
                 injectFrame(fr);
                 fr.clear();
+                long late = (System.nanoTime() - target) / 1000L;
+                if (late < 0) late = 0;
+                nFr++;
+                sumLateUs += late;
+                if (late > maxLateUs) maxLateUs = late;
+                if (!firstSet) { firstLateUs = late; firstSet = true; }
             }
         }
         liftAll();
     }
 
-    static void play(final int slot) {
+    // ---------- REFAZER ----------
+    // Prepara tudo JA no começo da contagem (ler arquivo, shell, InputManager) e espera beginPlay().
+    static void armPlay(final int slot) {
         if (state != 0) return;
         state = 2;
         stopFlag = false;
-        say("Refazendo a fase " + slot + "... não toque na tela. ■ para parar.");
+        playGo = false;
         new Thread(() -> {
+            prio();
             try {
                 ArrayList<long[]> ev = new ArrayList<>();
                 long lead = 0;
@@ -414,17 +451,28 @@ public class Recorder {
                 if (d == null) throw new Exception("gravação sem dispositivo");
                 loadMax(d);
                 initInject();
+
+                while (!playGo && !stopFlag) Thread.sleep(2);
+                if (stopFlag) { say("Parado."); return; }
+                say("Refazendo a fase " + slot + "... não toque na tela. ■ para parar.");
+
+                nFr = 0; sumLateUs = 0; maxLateUs = 0; firstLateUs = 0; firstSet = false;
+                long base = playT0;
                 int round = 0;
                 while (true) {
                     round++;
-                    if (loop) say("Rodada " + round + "... ■ para parar.");
-                    playOnce(ev, lead);
+                    if (loop && round > 1) say("Rodada " + round + "... ■ para parar.");
+                    playOnce(ev, lead, base);
                     if (stopFlag || !loop) break;
                     say("Repetindo em 2 s... ■ para parar.");
                     for (int i = 0; i < 20 && !stopFlag; i++) Thread.sleep(100);
                     if (stopFlag) break;
+                    base = System.nanoTime();
                 }
-                say(stopFlag ? "Parado." : "Fim da gravação. Aperte ▶ para refazer.");
+                String m = nFr > 0
+                    ? " Atraso: médio " + ms(sumLateUs / nFr) + " ms, máx " + ms(maxLateUs) + " ms, 1º toque +" + ms(firstLateUs) + " ms (" + nFr + " quadros)."
+                    : "";
+                say((stopFlag ? "Parado." : "Fim da gravação. Aperte ▶ para refazer.") + m);
             } catch (Throwable t) {
                 try { liftAll(); } catch (Throwable ignored) {}
                 imgr = null;
@@ -434,5 +482,11 @@ public class Recorder {
                 state = 0;
             }
         }).start();
+    }
+
+    // a contagem acabou: o tempo do refazer comeca a contar agora
+    static void beginPlay() {
+        playT0 = System.nanoTime();
+        playGo = true;
     }
 }
